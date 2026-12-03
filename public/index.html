@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="zh" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>webtor-clone · 学习版</title>
+<style>
+/* ==========================================================================
+   令牌层：语义映射自 liquid-glass-design 技能的 assets/tokens.css
+   （thin/regular/thick 三档材质 + 圆角/时长/标签色角色），
+   但数值采用 MoonTV 液态玻璃 v2 的真机实测值——这是关键教训：
+   技能默认的深色 tint（0.74/0.86）太厚、背景近纯黑时玻璃完全看不见；
+   必须薄 tint（regular≈0.45 / thick≈0.60）+ blur 24px saturate 180%
+   + 背景有可折射的彩色光晕，玻璃才成立。浅色同理用薄白 tint。
+   玻璃层级分工（治理规则：只给悬浮功能层，内容面实色）：
+     thin    → 全局状态条（最轻的浮动层）
+     regular → 顶栏（导航）、添加面板
+     thick   → 播放器浮层（压在内容之上的弹层）
+   ========================================================================== */
+:root{
+  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue","Segoe UI",system-ui,sans-serif;
+  --accent:#30d158;
+  --accent-cold:#0a84ff;
+  --danger:#ff453a;
+  --warn:#ff9f0a;
+  --radius-lg:18px; --radius-xl:24px; --radius-capsule:999px;
+  --ease-out:cubic-bezier(.23,1,.32,1);
+  --duration-base:300ms;
+  --material-blur:24px; --material-blur-thin:16px; --material-saturate:180%;
+}
+/* ---- 深色（默认） ---- */
+[data-theme="dark"]{
+  --label:rgba(255,255,255,1);
+  --label-secondary:rgba(235,235,245,.62);
+  --label-tertiary:rgba(235,235,245,.38);
+  --separator:rgba(255,255,255,.12);
+  --material-thin-tint:rgba(23,26,33,.35);
+  --material-regular-tint:rgba(23,26,33,.45);
+  --material-thick-tint:rgba(23,26,33,.60);
+  --glass-border:rgba(255,255,255,.14);
+  --glass-highlight:inset 0 1px 0 rgba(255,255,255,.14);
+  --surface-solid:#14171d;
+  --solid-fallback:#171a21;
+  --field-bg:rgba(255,255,255,.07);
+  --chip-bg:rgba(255,255,255,.10);
+  --bg-grad:linear-gradient(160deg,#0d1015 0%,#10141c 55%,#0a0c10 100%);
+  --glow-1:rgba(48,209,88,.15); --glow-2:rgba(10,132,255,.13); --glow-3:rgba(48,209,88,.07);
+  --shadow-glass:0 8px 32px rgba(0,0,0,.45);
+  color-scheme:dark;
+}
+/* ---- 浅色 ---- */
+[data-theme="light"]{
+  --label:rgba(0,0,0,.88);
+  --label-secondary:rgba(60,60,67,.64);
+  --label-tertiary:rgba(60,60,67,.42);
+  --separator:rgba(60,60,67,.16);
+  --material-thin-tint:rgba(255,255,255,.45);
+  --material-regular-tint:rgba(255,255,255,.55);
+  --material-thick-tint:rgba(255,255,255,.70);
+  --glass-border:rgba(255,255,255,.55);
+  --glass-highlight:inset 0 1px 0 rgba(255,255,255,.65);
+  --surface-solid:#ffffff;
+  --solid-fallback:#f2f3f7;
+  --field-bg:rgba(255,255,255,.55);
+  --chip-bg:rgba(120,120,128,.14);
+  --bg-grad:linear-gradient(160deg,#eef1f6 0%,#e7edf5 55%,#e9eef4 100%);
+  --glow-1:rgba(48,209,88,.10); --glow-2:rgba(10,132,255,.12); --glow-3:rgba(48,209,88,.05);
+  --shadow-glass:0 8px 32px rgba(31,38,135,.14);
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;font-family:var(--font-sans);color:var(--label);
+  background:var(--bg-grad);min-height:100vh;-webkit-font-smoothing:antialiased;
+  transition:background var(--duration-base) var(--ease-out),color var(--duration-base) var(--ease-out);
+}
+/* 全视口彩色光晕层（玻璃的「折射源」，MoonTV v2 的做法） */
+body::before{
+  content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(560px 380px at 12% -6%, var(--glow-1), transparent 65%),
+    radial-gradient(620px 420px at 88% -8%, var(--glow-2), transparent 65%),
+    radial-gradient(700px 500px at 50% 112%, var(--glow-3), transparent 65%);
+}
+/* ---------------- 玻璃材质（只给悬浮功能层） ---------------- */
+.glass-regular,.glass-thick,.glass-thin{
+  background:var(--material-regular-tint);
+  -webkit-backdrop-filter:blur(var(--material-blur)) saturate(var(--material-saturate));
+  backdrop-filter:blur(var(--material-blur)) saturate(var(--material-saturate));
+  border:1px solid var(--glass-border);
+  box-shadow:var(--glass-highlight),var(--shadow-glass);
+}
+.glass-thick{background:var(--material-thick-tint)}
+.glass-thin{
+  background:var(--material-thin-tint);
+  -webkit-backdrop-filter:blur(var(--material-blur-thin)) saturate(var(--material-saturate));
+  backdrop-filter:blur(var(--material-blur-thin)) saturate(var(--material-saturate));
+}
+/* 实色降级 */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .glass-regular,.glass-thick,.glass-thin{background:var(--solid-fallback)}
+}
+@media (prefers-reduced-transparency:reduce){
+  .glass-regular,.glass-thick,.glass-thin{background:var(--solid-fallback);backdrop-filter:none;-webkit-backdrop-filter:none}
+}
+@media (prefers-contrast:more){
+  .glass-regular,.glass-thick,.glass-thin{border-color:var(--label-secondary)}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition-duration:.01ms!important;animation-duration:.01ms!important}
+}
+/* ---------------- 布局 ---------------- */
+header{
+  position:sticky;top:12px;z-index:20;margin:12px auto 0;max-width:920px;
+  border-radius:var(--radius-xl);padding:14px 20px;
+  display:flex;align-items:center;gap:12px;
+}
+header .logo{font-size:20px;font-weight:700;letter-spacing:-.02em;white-space:nowrap}
+header .logo em{font-style:normal;color:var(--accent)}
+header .sub{color:var(--label-secondary);font-size:13px;flex:1}
+header button{min-height:40px;padding:8px 14px;font-size:13px}
+main{position:relative;z-index:1;max-width:920px;margin:0 auto;padding:14px 14px 90px}
+.stats{
+  border-radius:var(--radius-lg);padding:10px 18px;margin-bottom:14px;
+  display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--label-secondary);
+}
+.stats b{color:var(--label);font-weight:600}
+.add-panel{border-radius:var(--radius-xl);padding:18px 20px;margin-bottom:18px}
+.add-panel label{font-size:13px;color:var(--label-secondary);display:block;margin-bottom:8px}
+.add-row{display:flex;gap:10px;flex-wrap:wrap}
+.add-row input[type=text]{
+  flex:1 1 300px;min-height:44px;padding:10px 14px;font-size:15px;color:var(--label);
+  background:var(--field-bg);border:1px solid var(--separator);border-radius:14px;outline:none;
+}
+.add-row input[type=text]:focus{border-color:var(--accent)}
+button{
+  min-height:44px;padding:10px 18px;font-size:15px;font-weight:600;cursor:pointer;
+  border-radius:14px;border:1px solid transparent;transition:all var(--duration-base) var(--ease-out);
+}
+.btn-accent{background:var(--accent);color:#04150a}
+.btn-accent:hover{filter:brightness(1.08)}
+.btn-ghost{background:var(--chip-bg);color:var(--label);border-color:var(--separator)}
+.btn-small{min-height:36px;padding:6px 14px;font-size:13px;border-radius:var(--radius-capsule)}
+.msg{min-height:20px;font-size:13px;color:var(--label-secondary);margin-top:10px}
+.msg.err{color:var(--danger)}
+.cfg-line{font-size:12px;color:var(--label-tertiary);margin-top:2px}
+/* 内容面：种子卡片与文件列表保持实色（治理规则：内容区不用玻璃） */
+.torrent{
+  background:var(--surface-solid);border:1px solid var(--separator);
+  border-radius:var(--radius-lg);padding:16px 18px;margin-bottom:14px;
+}
+.torrent h3{margin:0 0 4px;font-size:16px;word-break:break-all}
+.torrent .meta{color:var(--label-secondary);font-size:13px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+.torrent .actions{margin-left:auto;display:flex;gap:8px}
+.bar{height:6px;border-radius:3px;background:var(--chip-bg);margin:10px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:3px;transition:width .6s var(--ease-out)}
+.notice{font-size:13px;border-radius:10px;padding:8px 12px;margin-top:10px}
+.notice.warn{background:rgba(255,159,10,.14);color:var(--warn)}
+.notice.err{background:rgba(255,69,58,.13);color:var(--danger)}
+.files{list-style:none;margin:10px 0 0;padding:0;border-top:1px solid var(--separator)}
+.files li{display:flex;align-items:center;gap:10px;padding:9px 2px;font-size:14px;border-bottom:1px solid var(--separator)}
+.files .fname{flex:1;word-break:break-all}
+.files .fsize{color:var(--label-tertiary);font-size:12px;white-space:nowrap}
+.chip{
+  font-size:11px;padding:2px 8px;border-radius:var(--radius-capsule);
+  background:var(--chip-bg);color:var(--label-secondary);white-space:nowrap;
+}
+.chip.video{color:var(--accent)} .chip.audio{color:var(--accent-cold)}
+.files a.dl{color:var(--label-secondary);font-size:13px;text-decoration:none;white-space:nowrap}
+.files a.dl:hover{color:var(--label)}
+.empty{color:var(--label-tertiary);text-align:center;padding:34px 0;font-size:14px}
+/* 播放器浮层：thick 玻璃外框/控制条，视频本体是内容、保持纯黑实色 */
+#playerPanel{display:none;position:sticky;bottom:12px;z-index:15;margin-top:18px;border-radius:var(--radius-xl);padding:12px}
+#playerPanel.open{display:block}
+#playerPanel .p-head{display:flex;align-items:center;gap:10px;padding:2px 6px 10px;font-size:14px}
+#playerPanel .p-head .fname{flex:1;word-break:break-all;font-weight:600}
+#playerPanel video{width:100%;max-height:56vh;background:#000;border-radius:14px;display:block}
+.bufbar{height:4px;border-radius:2px;background:var(--chip-bg);margin:10px 4px 2px;overflow:hidden}
+.bufbar i{display:block;height:100%;width:0;background:var(--accent-cold);transition:width .4s var(--ease-out)}
+.buftext{font-size:12px;color:var(--label-secondary);padding:0 4px}
+footer{position:relative;z-index:1;text-align:center;color:var(--label-tertiary);font-size:12px;padding:0 16px 26px}
+</style>
+</head>
+<body>
+<!-- 顶栏（导航层）→ 玻璃 regular -->
+<header class="glass-regular">
+  <div class="logo">webtor<em>-clone</em></div>
+  <div class="sub">学习版 · 服务端下种 + HTTP 边下边播（无时间限速）</div>
+  <button class="btn-ghost" id="themeBtn" title="切换深/浅色">浅色</button>
+</header>
+
+<main>
+  <!-- 全局状态条（最轻浮动层）→ 玻璃 thin -->
+  <div class="stats glass-thin" id="stats">全局状态加载中…</div>
+
+  <!-- 添加面板 → 玻璃 regular；三入口：磁力链 / .torrent URL / 文件上传 -->
+  <section class="add-panel glass-regular">
+    <label for="inp">磁力链接（magnet:）或 .torrent 文件地址（http/https）</label>
+    <div class="add-row">
+      <input id="inp" type="text" placeholder="magnet:?xt=urn:btih:…" autocomplete="off" spellcheck="false">
+      <button class="btn-accent" id="addBtn">添加种子</button>
+      <button class="btn-ghost" id="uploadBtn">上传 .torrent</button>
+      <input id="fileInp" type="file" accept=".torrent,application/x-bittorrent" hidden>
+    </div>
+    <div class="msg" id="msg"></div>
+    <div class="cfg-line" id="cfg"></div>
+  </section>
+
+  <section id="list"></section>
+
+  <!-- 播放器浮层（弹层）→ 玻璃 thick；视频本体实色 -->
+  <section id="playerPanel" class="glass-thick">
+    <div class="p-head">
+      <span class="fname" id="nowPlaying">未在播放</span>
+      <button class="btn-ghost btn-small" id="closePlayer">关闭</button>
+    </div>
+    <video id="video" controls preload="metadata" playsinline></video>
+    <div class="bufbar"><i id="bufFill"></i></div>
+    <div class="buftext" id="bufText">缓冲：—</div>
+  </section>
+</main>
+
+<footer>架构对照 Webtor：服务端 BT 客户端（≈torrent-web-seeder）· 元数据先行（≈magnet2torrent）· Range 流（≈ServeContent）· 预读/linger 对应实现见服务端注释</footer>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const fmtSize = (n) => {
+  if (n === null || n === undefined) return '—';
+  const u = ['B','KB','MB','GB','TB']; let i = 0; let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(v >= 100 ? 0 : 1) + ' ' + u[i];
+};
+const fmtSpeed = (n) => fmtSize(n) + '/s';
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const escJs = (s) => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+/* ---------- 主题切换（默认深色，浅色令牌成套切换） ---------- */
+const savedTheme = localStorage.getItem('wtc-theme');
+if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+function syncThemeBtn() { $('#themeBtn').textContent = document.documentElement.dataset.theme === 'dark' ? '浅色' : '深色'; }
+$('#themeBtn').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('wtc-theme', next);
+  syncThemeBtn();
+});
+syncThemeBtn();
+
+/* ---------- 添加种子：三入口 ---------- */
+function setMsg(text, isErr) {
+  const m = $('#msg'); m.textContent = text || ''; m.className = 'msg' + (isErr ? ' err' : '');
+}
+async function addByText() {
+  const input = $('#inp').value.trim();
+  if (!input) { setMsg('先粘贴一个磁力链或种子地址', true); return; }
+  setMsg('已提交，正在连接 swarm 抓元数据…（文件清单会先于下载出现）');
+  try {
+    const r = await fetch('/api/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input }) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || '添加失败');
+    $('#inp').value = '';
+    setMsg('添加成功：' + (data.infoHash || '解析中'));
+    refresh();
+  } catch (e) { setMsg(String(e.message || e), true); }
+}
+async function addByFile(file) {
+  if (!file) return;
+  setMsg('正在上传种子文件 ' + file.name + ' …');
+  try {
+    const buf = await file.arrayBuffer();
+    const r = await fetch('/api/add-file', { method: 'POST', headers: { 'Content-Type': 'application/x-bittorrent' }, body: buf });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || '上传失败');
+    setMsg('种子文件已添加：' + (data.infoHash || ''));
+    refresh();
+  } catch (e) { setMsg(String(e.message || e), true); }
+}
+$('#addBtn').addEventListener('click', addByText);
+$('#inp').addEventListener('keydown', (e) => { if (e.key === 'Enter') addByText(); });
+$('#uploadBtn').addEventListener('click', () => $('#fileInp').click());
+$('#fileInp').addEventListener('change', (e) => { addByFile(e.target.files[0]); e.target.value = ''; });
+
+/* ---------- 播放与缓冲进度 ---------- */
+function playFile(infoHash, index, name) {
+  const v = $('#video');
+  v.src = `/stream/${infoHash}/${index}`;
+  $('#nowPlaying').textContent = name;
+  $('#playerPanel').classList.add('open');
+  $('#playerPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  v.play().catch(() => {});
+}
+function updateBuffer() {
+  const v = $('#video');
+  const fill = $('#bufFill'); const txt = $('#bufText');
+  if (!v.duration || !isFinite(v.duration) || !v.buffered.length) { fill.style.width = '0'; txt.textContent = '缓冲：—'; return; }
+  const end = v.buffered.end(v.buffered.length - 1);
+  const pct = Math.min(100, (end / v.duration) * 100);
+  fill.style.width = pct.toFixed(1) + '%';
+  txt.textContent = `缓冲：已缓冲 ${end.toFixed(1)}s / 共 ${v.duration.toFixed(1)}s（${pct.toFixed(0)}%）· 当前 ${v.currentTime.toFixed(1)}s`;
+}
+setInterval(updateBuffer, 500);
+$('#video').addEventListener('progress', updateBuffer);
+$('#closePlayer').addEventListener('click', () => {
+  const v = $('#video'); v.pause(); v.removeAttribute('src'); v.load();
+  $('#playerPanel').classList.remove('open');
+});
+
+/* ---------- 任务管理 ---------- */
+async function act(infoHash, action) {
+  if (action === 'delete') {
+    await fetch('/api/torrent/' + infoHash, { method: 'DELETE' });
+  } else {
+    await fetch(`/api/torrent/${infoHash}/${action}`, { method: 'POST' });
+  }
+  refresh();
+}
+window.playFile = playFile; window.act = act;
+
+/* ---------- 状态轮询（全局 + 单种子，2 秒跳动刷新） ---------- */
+async function refresh() {
+  let data;
+  try { data = await (await fetch('/api/status')).json(); } catch (e) { return; }
+  const g = data.global;
+  $('#stats').innerHTML =
+    `<span>全局进度 <b>${(g.progress * 100).toFixed(1)}%</b></span>` +
+    `<span>↓ <b>${fmtSpeed(g.downloadSpeed)}</b></span>` +
+    `<span>↑ <b>${fmtSpeed(g.uploadSpeed)}</b></span>` +
+    `<span>种子 <b>${g.numTorrents}</b></span>` +
+    `<span>peer 合计 <b>${g.numPeers}</b></span>`;
+  const box = $('#list');
+  if (!data.torrents.length) {
+    box.innerHTML = '<div class="empty">还没有种子。粘贴磁力链、种子地址，或上传 .torrent 文件开始——元数据到达后这里会先列出文件清单。</div>';
+    return;
+  }
+  box.innerHTML = data.torrents.map((t) => {
+    const title = t.ready ? (t.name || t.infoHash) : '抓元数据中… ' + t.infoHash.slice(0, 12) + '…';
+    let notice = '';
+    if (t.error) notice = `<div class="notice err">出错：${esc(t.error)}</div>`;
+    else if (t.metadataTimeout) notice = '<div class="notice warn">元数据等待超时：还没从 tracker/DHT 找到能给元数据的 peer。可以继续挂着等，或检查磁力是否有效、网络是否放行 UDP。</div>';
+    else if (!t.ready) notice = '<div class="notice warn" style="background:transparent;color:var(--label-tertiary)">等待 metadata…（靠 tracker/DHT 从 peer 处抓取，文件清单随后出现）</div>';
+    const files = t.files.map((f) => {
+      const typeChip = f.type === 'video' ? '<span class="chip video">视频</span>'
+        : f.type === 'audio' ? '<span class="chip audio">音频</span>' : '<span class="chip">文件</span>';
+      const playBtn = f.type === 'video'
+        ? `<button class="btn-accent btn-small" onclick="playFile('${t.infoHash}',${f.index},'${escJs(f.name)}')">播放</button>` : '';
+      return `<li>${typeChip}<span class="fname">${esc(f.name)}</span>
+        <span class="fsize">${fmtSize(f.length)} · ${(f.progress * 100).toFixed(0)}%</span>
+        ${playBtn}
+        <a class="dl" href="/stream/${t.infoHash}/${f.index}?download=1">下载</a>
+      </li>`;
+    }).join('');
+    return `<article class="torrent">
+      <h3>${esc(title)}${t.paused ? '（已暂停）' : ''}</h3>
+      <div class="meta">
+        <span>进度 ${(t.progress * 100).toFixed(1)}%</span>
+        <span>↓ ${fmtSpeed(t.downloadSpeed)}</span>
+        <span>↑ ${fmtSpeed(t.uploadSpeed)}</span>
+        <span>peer ${t.numPeers}</span>
+        <span>共 ${fmtSize(t.length)}</span>
+        <span class="actions">
+          ${t.paused
+            ? `<button class="btn-ghost btn-small" onclick="act('${t.infoHash}','resume')">继续</button>`
+            : `<button class="btn-ghost btn-small" onclick="act('${t.infoHash}','pause')">暂停</button>`}
+          <button class="btn-ghost btn-small" style="color:var(--danger)" onclick="act('${t.infoHash}','delete')">删除</button>
+        </span>
+      </div>
+      <div class="bar"><i style="width:${(t.progress * 100).toFixed(1)}%"></i></div>
+      ${notice}
+      ${t.ready ? `<ul class="files">${files}</ul>` : ''}
+    </article>`;
+  }).join('');
+}
+refresh();
+setInterval(refresh, 2000);
+fetch('/api/config').then((r) => r.json()).then((c) => {
+  $('#cfg').textContent = `当前参数：MAX_PEERS=${c.maxPeers}（默认 55）· READAHEAD=${c.readaheadMb}MB（默认 20，对齐 Webtor seeder）· 元数据超时 ${c.metadataTimeoutS}s · 额外 tracker ${c.extraTrackers.length} 条`;
+}).catch(() => {});
+</script>
+</body>
+</html>
