@@ -226,6 +226,7 @@ footer{position:relative;z-index:1;text-align:center;color:var(--label-tertiary)
 
 <footer>架构对照 Webtor：服务端 BT 客户端（≈torrent-web-seeder）· 元数据先行（≈magnet2torrent）· Range 流（≈ServeContent）· 预读/linger 对应实现见服务端注释</footer>
 
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
 <script>
 const $ = (s) => document.querySelector(s);
 const fmtSize = (n) => {
@@ -284,16 +285,76 @@ $('#inp').addEventListener('keydown', (e) => { if (e.key === 'Enter') addByText(
 $('#uploadBtn').addEventListener('click', () => $('#fileInp').click());
 $('#fileInp').addEventListener('change', (e) => { addByFile(e.target.files[0]); e.target.value = ''; });
 
-/* ---------- 播放与缓冲进度 ---------- */
-function playFile(infoHash, index, name) {
+/* ---------- 播放与缓冲进度 ----------
+ * 播放走 HLS 制备（≈ Webtor 的做法）：点播放 → 服务端先把文件处理成
+ * HLS 分片（规范文件只切片、秒级；不规范文件转码成标准规格），
+ * 播放器拉分片播。Safari 用原生 HLS，Chrome 系用 hls.js。
+ * 制备失败时自动回退到原来的 /stream 直出。 */
+let hlsInst = null;
+let playToken = 0;
+let preparing = false;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function setBufText(t) { $('#bufText').textContent = t; }
+
+function fallbackToStream(infoHash, index) {
+  preparing = false;
   const v = $('#video');
   v.src = `/stream/${infoHash}/${index}`;
+  v.play().catch(() => {});
+  setBufText('HLS 制备不可用，已回退为原文件直出');
+}
+
+function attachHls(url) {
+  preparing = false;
+  const v = $('#video');
+  if (v.canPlayType('application/vnd.apple.mpegurl')) {
+    v.src = url; // Safari / iOS：原生 HLS
+  } else if (window.Hls && Hls.isSupported()) {
+    if (hlsInst) { hlsInst.destroy(); hlsInst = null; }
+    hlsInst = new Hls({ maxBufferLength: 60 });
+    hlsInst.loadSource(url);
+    hlsInst.attachMedia(v);
+  } else {
+    return false;
+  }
+  v.play().catch(() => {});
+  return true;
+}
+
+async function playFile(infoHash, index, name) {
+  const my = ++playToken;
+  preparing = true;
+  if (hlsInst) { hlsInst.destroy(); hlsInst = null; }
+  const v = $('#video');
+  v.removeAttribute('src'); v.load();
   $('#nowPlaying').textContent = name;
   $('#playerPanel').classList.add('open');
   $('#playerPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  v.play().catch(() => {});
+  setBufText('正在准备播放…');
+  try { await fetch(`/api/hls/${infoHash}/${index}/start`, { method: 'POST' }); } catch (e) { /* 状态轮询里再处理 */ }
+  while (my === playToken) {
+    let s = null;
+    try { s = await (await fetch(`/api/hls/${infoHash}/${index}/status`)).json(); } catch (e) { /* 网络抖动，继续轮询 */ }
+    if (my !== playToken) return;
+    if (s) {
+      if (s.state === 'error') { fallbackToStream(infoHash, index); return; }
+      if (s.state === 'waiting-download') {
+        setBufText('文件还没下完，下完会自动开始制备…');
+      } else if (s.playlist) {
+        if (!attachHls(s.playlist)) { fallbackToStream(infoHash, index); }
+        return;
+      } else if (s.mode === 'transcode') {
+        setBufText(`正在转码成手机能播的标准格式… ${(s.progress * 100).toFixed(0)}%（转好会缓存，下次秒开）`);
+      } else {
+        setBufText('正在切片准备播放…');
+      }
+    }
+    await sleep(1500);
+  }
 }
 function updateBuffer() {
+  if (preparing) return; // 制备阶段的状态文字由 playFile 轮询负责
   const v = $('#video');
   const fill = $('#bufFill'); const txt = $('#bufText');
   if (!v.duration || !isFinite(v.duration) || !v.buffered.length) { fill.style.width = '0'; txt.textContent = '缓冲：—'; return; }
@@ -305,6 +366,8 @@ function updateBuffer() {
 setInterval(updateBuffer, 500);
 $('#video').addEventListener('progress', updateBuffer);
 $('#closePlayer').addEventListener('click', () => {
+  playToken += 1; preparing = false;
+  if (hlsInst) { hlsInst.destroy(); hlsInst = null; }
   const v = $('#video'); v.pause(); v.removeAttribute('src'); v.load();
   $('#playerPanel').classList.remove('open');
 });

@@ -375,6 +375,11 @@ app.delete('/api/torrent/:infoHash', (req, res) => {
   const topDirs = [...new Set((t.files || []).map((f) => f.path.split('/')[0]).filter(Boolean))];
   t.destroy({ destroyStore: true }, () => {
     stateMap.delete(ih);
+    // HLS 制备缓存一并清掉（正在跑的制备先杀进程）
+    for (const [k, job] of hlsJobs) {
+      if (k.startsWith(ih + ':')) { if (job.proc) { try { job.proc.kill('SIGKILL'); } catch (e) { /* 忽略 */ } } hlsJobs.delete(k); }
+    }
+    try { fs.rmSync(path.join(HLS_DIR, ih), { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
     for (const d of topDirs) {
       try { fs.rmdirSync(path.join(DOWNLOAD_DIR, d)); } catch (e) { /* 非空或不存在则忽略 */ }
     }
@@ -466,6 +471,201 @@ app.get('/stream/:infoHash/:index', (req, res) => {
     if (fc.active <= 0) scheduleFocusRelease(t, fc);
   });
   stream.pipe(res);
+});
+
+/* ------------- HLS 制备（≈ Webtor 的 content-transcoder） -------------
+ * Webtor 官网从不把原文件整条推给播放器：服务端先把视频处理成 HLS
+ * （小分片 + 标准编码），播放器只拉分片——这正是它在 iPhone 上稳的原因：
+ * Safari 的 AVFoundation 对 HLS 是原生支持，对「一条大文件 Range 流」
+ * 则要求数据又快又稳，还对 H.264 的 profile/level 严格卡表（4K60 标
+ * L5.1 这类不规范文件会被拒解码、只放声音画面黑；桌面 Chrome 不卡表，
+ * 所以同一个文件电脑能播手机不能播）。
+ * 本制备层做同样的事：
+ *   - 编码已规范（H.264 且 level 容量够装下分辨率×帧率、音轨是 AAC）
+ *     → -c copy 只切分片，秒级完成、画质无损；
+ *   - 否则 → 转码到 1080p30 H.264 High@L4.2 + AAC（所有 iPhone 都能解
+ *     的标准规格），转码产物落盘缓存，第二次播放直接 ready。
+ * 制备要求文件已下完（转码读本地完整文件最稳；下载本身在这台机器上
+ * 很快）。原文件与 /stream 直出保持不动，HLS 是播放器的首选路径。
+ */
+import { spawn, execFile } from 'node:child_process';
+
+const HLS_DIR = path.join(DOWNLOAD_DIR, '.hls');
+fs.mkdirSync(HLS_DIR, { recursive: true });
+// key `${infoHash}:${index}` -> { state, mode, progress, error, proc }
+const hlsJobs = new Map();
+
+function hlsDirFor(infoHash, index) { return path.join(HLS_DIR, infoHash, String(index)); }
+
+function ffprobeJson(filePath) {
+  return new Promise((resolve, reject) => {
+    execFile('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', filePath],
+      (err, out) => {
+        if (err) return reject(err);
+        try { resolve(JSON.parse(out)); } catch (e) { reject(e); }
+      });
+  });
+}
+
+function fpsOf(rate) {
+  const parts = String(rate || '0/1').split('/').map(Number);
+  return parts[1] ? parts[0] / parts[1] : 0;
+}
+
+// H.264 level 容量表：[MaxFS(宏块), MaxMBPS(宏块/秒)]——判断声明的 level
+// 是否真能装下这条流（分辨率×帧率），装不下 = 不规范文件，苹果会拒解
+const H264_LEVEL_CAPS = {
+  40: [8192, 245760], 41: [8192, 245760], 42: [8704, 522240],
+  50: [22080, 589824], 51: [36864, 983040], 52: [36864, 2073600],
+};
+function h264LevelOk(v) {
+  const lvl = v.level || 0;
+  const cap = H264_LEVEL_CAPS[lvl];
+  if (!cap || !v.width || !v.height) return false;
+  const mbfs = Math.ceil(v.width / 16) * Math.ceil(v.height / 16);
+  const mbps = mbfs * (fpsOf(v.avg_frame_rate || v.r_frame_rate) || 25);
+  return mbfs <= cap[0] && mbps <= cap[1];
+}
+
+function hlsStatus(infoHash, index) {
+  const job = hlsJobs.get(infoHash + ':' + index);
+  const dir = hlsDirFor(infoHash, index);
+  const hasPlaylist = fs.existsSync(path.join(dir, 'index.m3u8'));
+  if (!job) {
+    if (fs.existsSync(path.join(dir, 'done')) && hasPlaylist) {
+      return { state: 'ready', mode: 'cache', progress: 1, playlist: `/hls/${infoHash}/${index}/index.m3u8`, error: null };
+    }
+    return { state: 'idle', mode: null, progress: 0, playlist: null, error: null };
+  }
+  return {
+    state: job.state, mode: job.mode, progress: job.progress || 0,
+    playlist: hasPlaylist ? `/hls/${infoHash}/${index}/index.m3u8` : null,
+    error: job.error || null,
+  };
+}
+
+async function runHlsJob(t, fileIndex, job) {
+  const file = t.files[fileIndex];
+  const dir = hlsDirFor(t.infoHash, fileIndex);
+  const filePath = path.join(DOWNLOAD_DIR, file.path);
+  try {
+    const probe = await ffprobeJson(filePath);
+    const streams = probe.streams || [];
+    const v = streams.find((s) => s.codec_type === 'video');
+    const a = streams.find((s) => s.codec_type === 'audio');
+    if (!v) throw new Error('文件里没有视频轨');
+    job.duration = parseFloat((probe.format && probe.format.duration) || 0) || 0;
+    const clean = v.codec_name === 'h264' && h264LevelOk(v);
+    const args = ['-hide_banner', '-y', '-i', filePath, '-map', '0:v:0', '-map', '0:a:0?'];
+    if (clean) {
+      job.mode = a && a.codec_name !== 'aac' ? 'copy-fix-audio' : 'copy';
+      args.push('-c:v', 'copy');
+      if (a && a.codec_name !== 'aac') args.push('-c:a', 'aac', '-b:a', '160k', '-ac', '2');
+      else if (a) args.push('-c:a', 'copy');
+    } else {
+      job.mode = 'transcode';
+      args.push(
+        '-vf', 'fps=30,scale=-2:min(1080\\,ih)',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-level', '4.2',
+        '-crf', '20', '-maxrate', '10M', '-bufsize', '20M',
+        '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
+      );
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    args.push(
+      '-f', 'hls', '-hls_time', '4', '-hls_playlist_type', 'event',
+      '-hls_flags', 'append_list+independent_segments',
+      '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
+      '-progress', 'pipe:2',
+      path.join(dir, 'index.m3u8'),
+    );
+    console.log('[hls] 开始制备', t.infoHash.slice(0, 8), 'file#', fileIndex, '模式', job.mode);
+    const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    job.proc = proc;
+    let stderrTail = '';
+    proc.stderr.on('data', (chunk) => {
+      const text = String(chunk);
+      stderrTail = (stderrTail + text).slice(-2000);
+      const m = text.match(/out_time_ms=(\d+)/g);
+      if (m && job.duration > 0) {
+        const last = m[m.length - 1];
+        const us = parseInt(last.split('=')[1], 10);
+        job.progress = Math.min(0.99, (us / 1e6) / job.duration);
+      }
+    });
+    proc.on('error', (err) => { job.state = 'error'; job.error = 'ffmpeg 启动失败：' + err.message; });
+    proc.on('close', (code) => {
+      job.proc = null;
+      if (code === 0) {
+        try { fs.writeFileSync(path.join(dir, 'done'), job.mode); } catch (e) { /* 忽略 */ }
+        job.state = 'ready'; job.progress = 1;
+        console.log('[hls] 制备完成', t.infoHash.slice(0, 8), 'file#', fileIndex, job.mode);
+      } else {
+        job.state = 'error';
+        job.error = 'ffmpeg 退出码 ' + code + '：' + stderrTail.split('\n').filter(Boolean).slice(-2).join(' ');
+        console.error('[hls] 制备失败', job.error);
+      }
+    });
+  } catch (err) {
+    job.state = 'error';
+    job.error = String((err && err.message) || err);
+  }
+}
+
+function ensureHlsJob(t, fileIndex) {
+  const key = t.infoHash + ':' + fileIndex;
+  const existing = hlsJobs.get(key);
+  if (existing && (existing.state === 'preparing' || existing.state === 'ready')) return existing;
+  const st = hlsStatus(t.infoHash, fileIndex);
+  if (st.state === 'ready') {
+    const job = { state: 'ready', mode: st.mode, progress: 1, error: null, proc: null };
+    hlsJobs.set(key, job);
+    return job;
+  }
+  const file = t.files[fileIndex];
+  const job = { state: 'preparing', mode: null, progress: 0, error: null, proc: null };
+  if (fileProgress(t, file) < 0.999) {
+    job.state = 'waiting-download';
+    hlsJobs.set(key, job);
+    return job;
+  }
+  hlsJobs.set(key, job);
+  runHlsJob(t, fileIndex, job);
+  return job;
+}
+
+app.post('/api/hls/:infoHash/:index/start', (req, res) => {
+  const t = client.get(req.params.infoHash);
+  const st = stateMap.get(req.params.infoHash);
+  if (!t || !st || !st.ready) return res.status(404).json({ error: '种子或元数据不存在' });
+  const fileIndex = parseInt(req.params.index, 10);
+  if (!t.files[fileIndex]) return res.status(404).json({ error: '文件不存在' });
+  const job = ensureHlsJob(t, fileIndex);
+  // 还在下载的种子：下载完成后下一次 start 自动转入制备
+  if (job.state === 'waiting-download' && fileProgress(t, t.files[fileIndex]) >= 0.999) {
+    job.state = 'preparing';
+    runHlsJob(t, fileIndex, job);
+  }
+  res.json(hlsStatus(req.params.infoHash, fileIndex));
+});
+
+app.get('/api/hls/:infoHash/:index/status', (req, res) => {
+  res.json(hlsStatus(req.params.infoHash, parseInt(req.params.index, 10)));
+});
+
+app.get('/hls/:infoHash/:index/:file', (req, res) => {
+  const name = path.basename(req.params.file);
+  if (!/^(index\.m3u8|seg_\d+\.ts)$/.test(name)) return res.status(404).end();
+  const p = path.join(hlsDirFor(req.params.infoHash, parseInt(req.params.index, 10)), name);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  if (name.endsWith('.m3u8')) {
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+    res.setHeader('Cache-Control', 'no-cache');
+  } else {
+    res.setHeader('Content-Type', 'video/mp2t');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+  }
+  res.sendFile(p);
 });
 
 app.use(express.static(path.join(__dirname, 'public')));
