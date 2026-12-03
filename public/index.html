@@ -8,10 +8,12 @@
 /* ==========================================================================
    令牌层：语义映射自 liquid-glass-design 技能的 assets/tokens.css
    （thin/regular/thick 三档材质 + 圆角/时长/标签色角色），
-   但数值采用 MoonTV 液态玻璃 v2 的真机实测值——这是关键教训：
-   技能默认的深色 tint（0.74/0.86）太厚、背景近纯黑时玻璃完全看不见；
-   必须薄 tint（regular≈0.45 / thick≈0.60）+ blur 24px saturate 180%
-   + 背景有可折射的彩色光晕，玻璃才成立。浅色同理用薄白 tint。
+   数值原采用 MoonTV 液态玻璃 v2 的真机实测值，但 v2 的光晕几何在真机上
+   仍被判「面板读起来像实色」：光晕核心落在居中内容列之外的空白边距里，
+   面板只压到光晕的弱尾巴，玻璃后面近乎纯黑——薄 tint 压纯黑 = 实色。
+   v3 修正（本文件）：tint 再薄一档（.30/.38/.50），光晕核心移进内容列、
+   放大并提 alpha（绿 .26 / 蓝 .22 / 底 .14 + 中部 .15），让顶栏、添加
+   面板、播放器浮层背后都有可折射的彩色光。浅色令牌维持不变。
    玻璃层级分工（治理规则：只给悬浮功能层，内容面实色）：
      thin    → 全局状态条（最轻的浮动层）
      regular → 顶栏（导航）、添加面板
@@ -34,9 +36,9 @@
   --label-secondary:rgba(235,235,245,.62);
   --label-tertiary:rgba(235,235,245,.38);
   --separator:rgba(255,255,255,.12);
-  --material-thin-tint:rgba(23,26,33,.35);
-  --material-regular-tint:rgba(23,26,33,.45);
-  --material-thick-tint:rgba(23,26,33,.60);
+  --material-thin-tint:rgba(23,26,33,.30);
+  --material-regular-tint:rgba(23,26,33,.38);
+  --material-thick-tint:rgba(23,26,33,.50);
   --glass-border:rgba(255,255,255,.14);
   --glass-highlight:inset 0 1px 0 rgba(255,255,255,.14);
   --surface-solid:#14171d;
@@ -44,7 +46,7 @@
   --field-bg:rgba(255,255,255,.07);
   --chip-bg:rgba(255,255,255,.10);
   --bg-grad:linear-gradient(160deg,#0d1015 0%,#10141c 55%,#0a0c10 100%);
-  --glow-1:rgba(48,209,88,.15); --glow-2:rgba(10,132,255,.13); --glow-3:rgba(48,209,88,.07);
+  --glow-1:rgba(48,209,88,.26); --glow-2:rgba(10,132,255,.22); --glow-3:rgba(48,209,88,.14); --glow-4:rgba(10,132,255,.15);
   --shadow-glass:0 8px 32px rgba(0,0,0,.45);
   color-scheme:dark;
 }
@@ -64,7 +66,7 @@
   --field-bg:rgba(255,255,255,.55);
   --chip-bg:rgba(120,120,128,.14);
   --bg-grad:linear-gradient(160deg,#eef1f6 0%,#e7edf5 55%,#e9eef4 100%);
-  --glow-1:rgba(48,209,88,.10); --glow-2:rgba(10,132,255,.12); --glow-3:rgba(48,209,88,.05);
+  --glow-1:rgba(48,209,88,.10); --glow-2:rgba(10,132,255,.12); --glow-3:rgba(48,209,88,.05); --glow-4:rgba(10,132,255,.07);
   --shadow-glass:0 8px 32px rgba(31,38,135,.14);
   color-scheme:light;
 }
@@ -79,9 +81,10 @@ body{
 body::before{
   content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
   background:
-    radial-gradient(560px 380px at 12% -6%, var(--glow-1), transparent 65%),
-    radial-gradient(620px 420px at 88% -8%, var(--glow-2), transparent 65%),
-    radial-gradient(700px 500px at 50% 112%, var(--glow-3), transparent 65%);
+    radial-gradient(900px 560px at 26% -6%, var(--glow-1), transparent 72%),
+    radial-gradient(900px 560px at 76% -8%, var(--glow-2), transparent 72%),
+    radial-gradient(760px 520px at 50% 36%, var(--glow-4), transparent 70%),
+    radial-gradient(820px 540px at 50% 110%, var(--glow-3), transparent 70%);
 }
 /* ---------------- 玻璃材质（只给悬浮功能层） ---------------- */
 .glass-regular,.glass-thick,.glass-thin{
