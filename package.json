@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2","webtorrent":"^1.9.7"},"description":"学习用 Webtor 架构复刻：服务端 BitTorrent 客户端 + HTTP Range 流式播放","main":"server.js","name":"webtor-clone-study","scripts":{"start":"node server.js"},"type":"module","version":"0.1.0"}

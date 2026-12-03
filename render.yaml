@@ -1,0 +1,13 @@
+# Render 部署备忘（Blueprint）——学习版，未实际部署
+# 已知限制见 README.md「部署到 Render」一节：免费版磁盘临时、实例休眠、
+# UDP/DHT 大概率受限，BT 找 peer 会受影响。
+services:
+  - type: web
+    name: webtor-clone
+    runtime: node
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: APP_PASSWORD
+        sync: false # 在 Render 面板里手动填；留空则无密码门
+    # Render 会注入 PORT 环境变量，server.js 已读取

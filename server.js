@@ -1,0 +1,411 @@
+'use strict';
+/*
+ * webtor-clone（学习版）服务端
+ * ---------------------------------------------------------------------------
+ * 架构对照 Webtor（webtor.io 开源栈）：
+ *   - 本文件整体 ≈ torrent-web-seeder：服务端常驻一个 BitTorrent 客户端，
+ *     浏览器永远不跑 BT，只发普通 HTTP 请求。
+ *   - 元数据阶段 ≈ magnet2torrent + torrent-store：先靠磁力里的 tracker /
+ *     DHT 把 info 元数据抓回来，文件清单在数据下完之前就返回前端
+ *     （'metadata' 事件）；抓到的 .torrent 会落盘，服务重启后自动恢复
+ *     （≈ torrent-store 的持久化角色）。
+ *   - /stream 接口 ≈ Webtor 用 Go http.ServeContent 输出文件流的做法：
+ *     这里用 webtorrent 的 file.createReadStream({start,end}) 挂在一个
+ *     手写的 Range 感知端点后面，拖动进度条 = 浏览器发新 Range。
+ *   - 分片优先级 ≈ Webtor 的 Reader 驱动优先：createReadStream 把读取点
+ *     分片提为 critical；file.select() 把播放文件整体标优先；预读窗口
+ *     （READAHEAD_MB）整段提优先级——点哪播哪、拖哪下哪。
+ *   - linger ≈ Webtor 的 READER_LINGER（默认 90s）：读者断开后不立刻
+ *     撤销分片优先级，留一段窗口给重连/拖动回来，避免反复横跳。
+ *   - 不做 webtor.io 官网的 20 分钟限速：那是 SaaS 的商业限制，
+ *     不属于协议/架构本身，本学习版按要求不实现任何时间限速。
+ *
+ * 版本说明：webtorrent 特意钉 1.9.7。2.8.5 + parse-torrent 11.0.24 组合
+ * 在 Node 24 上 add 磁力必崩（_onTorrentId 里 infoHash 为 undefined），
+ * 1.9.7 是久经验证的服务端版本，API 对本项目足够。
+ */
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import WebTorrent from 'webtorrent';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PORT = parseInt(process.env.PORT || '8080', 10);
+const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || path.join(__dirname, 'data');
+const TORRENT_DIR = path.join(DOWNLOAD_DIR, '.torrents'); // 恢复用的 .torrent 存档
+const APP_PASSWORD = process.env.APP_PASSWORD || '';
+
+/* ---------------- 可调参数（调优实验入口，含义见 README） ----------------
+ * MAX_PEERS:     单个种子的最大 peer 连接数（webtorrent 的 maxConns）。
+ * READAHEAD_MB:  流式播放时的预读窗口（MB）——对齐 Webtor seeder 的
+ *                MAX_READAHEAD 默认值 20MB：读取点前方这么多字节的分片
+ *                会被提前提到高优先级，拖动/起播更稳，但会多占带宽。
+ * EXTRA_TRACKERS: 额外 tracker（逗号分隔），追加到磁力自带 tracker 之外；
+ *                不设此变量时用下面这份内置公共 tracker 列表。
+ * METADATA_TIMEOUT_S: 元数据等待超时（秒），超时后 UI 给明确提示（不删种）。
+ */
+const MAX_PEERS = parseInt(process.env.MAX_PEERS || '55', 10);
+const READAHEAD_MB = parseFloat(process.env.READAHEAD_MB || '20');
+const METADATA_TIMEOUT_S = parseInt(process.env.METADATA_TIMEOUT_S || '120', 10);
+const LINGER_MS = 90 * 1000; // 对应 Webtor READER_LINGER 默认 90 秒
+const DEFAULT_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://tracker.coppersurfer.tk:6969/announce',
+  'udp://tracker.leechers-paradise.org:6969/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'wss://tracker.openwebtorrent.com',
+  'wss://tracker.btorrent.xyz',
+];
+const EXTRA_TRACKERS = (process.env.EXTRA_TRACKERS
+  ? process.env.EXTRA_TRACKERS.split(',').map((s) => s.trim()).filter(Boolean)
+  : DEFAULT_TRACKERS);
+
+fs.mkdirSync(TORRENT_DIR, { recursive: true });
+
+const app = express();
+app.use(express.json());
+
+/* ---------------- 简单密码门（对应 Webtor 自托管的 ADMIN_PASSWORD 思路） -- */
+const AUTH_TOKEN = APP_PASSWORD
+  ? crypto.createHash('sha256').update('wtc:' + APP_PASSWORD).digest('hex')
+  : null;
+
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach((part) => {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+
+app.post('/login', (req, res) => {
+  if (!AUTH_TOKEN) return res.json({ ok: true, needed: false });
+  if (req.body && req.body.password === APP_PASSWORD) {
+    res.setHeader('Set-Cookie', `wtc_auth=${AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+    return res.json({ ok: true });
+  }
+  return res.status(401).json({ ok: false, error: '密码不对' });
+});
+
+app.use((req, res, next) => {
+  if (!AUTH_TOKEN) return next();
+  if (parseCookies(req).wtc_auth === AUTH_TOKEN) return next();
+  if (req.path === '/' || req.path.endsWith('.html')) {
+    return res.type('html').send(LOGIN_HTML);
+  }
+  return res.status(401).json({ error: '需要登录' });
+});
+
+/* ---------------- 服务端 BT 客户端（≈ torrent-web-seeder 本体） ---------- */
+const client = new WebTorrent({
+  // 与 Webtor seeder 相同的思路：连接数等上限留给部署配置（见上方 MAX_PEERS）；
+  // DHT 与 tracker 默认开启，负责找 peer 和抓元数据。
+  dht: true,
+  tracker: true,
+  maxConns: MAX_PEERS,
+  // BT 监听端口（默认 0=随机；自托管/端口映射场景可固定，如 TORRENT_PORT=6881）
+  torrentPort: parseInt(process.env.TORRENT_PORT || '0', 10),
+});
+
+client.on('error', (err) => console.error('[webtorrent]', err.message));
+
+// infoHash -> { ready, addedAt, error }，元数据到达后 ready=true
+const stateMap = new Map();
+// infoHash -> linger 定时器（读者断开后延迟撤销预读优先级）
+const lingerTimers = new Map();
+
+function addTorrent(input) {
+  // announce: 把 EXTRA_TRACKERS 追加到磁力/种子自带的 tracker 之外，
+  // tracker 越多、活的越多，元数据和 peer 发现越快（webtorrent 会合并去重）
+  const torrent = client.add(input, { path: DOWNLOAD_DIR, announce: EXTRA_TRACKERS });
+  const ih = torrent.infoHash;
+  if (ih && !stateMap.has(ih)) {
+    stateMap.set(ih, { ready: false, addedAt: Date.now(), error: null });
+  }
+  torrent.on('infoHash', () => {
+    if (!stateMap.has(torrent.infoHash)) {
+      stateMap.set(torrent.infoHash, { ready: false, addedAt: Date.now(), error: null });
+    }
+  });
+  torrent.on('metadata', () => {
+    // 元数据先行：此刻文件清单已完整，但数据可能 0% —— 和 Webtor 一样
+    const st = stateMap.get(torrent.infoHash) || { addedAt: Date.now(), error: null };
+    st.ready = true;
+    stateMap.set(torrent.infoHash, st);
+    console.log('[metadata]', torrent.infoHash, torrent.name, torrent.files.length, '个文件');
+    // 持久化 .torrent（≈ torrent-store）：重启后靠它恢复任务列表
+    try {
+      fs.writeFileSync(path.join(TORRENT_DIR, torrent.infoHash + '.torrent'), torrent.torrentFile);
+    } catch (e) { console.error('[persist]', e.message); }
+  });
+  torrent.on('error', (err) => {
+    console.error('[torrent]', torrent.infoHash, err.message);
+    const st = stateMap.get(torrent.infoHash);
+    if (st) st.error = String(err.message || err);
+  });
+  return torrent;
+}
+
+function fileType(name) {
+  const ext = path.extname(name).toLowerCase();
+  if (['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi'].includes(ext)) return 'video';
+  if (['.mp3', '.flac', '.m4a', '.wav', '.ogg'].includes(ext)) return 'audio';
+  return 'other';
+}
+
+function torrentSummary(t) {
+  const st = stateMap.get(t.infoHash) || { ready: false, addedAt: Date.now(), error: null };
+  // 元数据超时：明确告诉前端「等太久了」，而不是无限转圈（种子保留，可继续等或删）
+  const metadataTimeout = !st.ready && (Date.now() - st.addedAt > METADATA_TIMEOUT_S * 1000);
+  return {
+    infoHash: t.infoHash,
+    name: t.name || null,
+    ready: st.ready,
+    paused: !!t.paused,
+    progress: t.progress,
+    downloaded: t.downloaded,
+    uploaded: t.uploaded,
+    downloadSpeed: t.downloadSpeed,
+    uploadSpeed: t.uploadSpeed,
+    numPeers: t.numPeers,
+    length: t.length || 0,
+    error: st.error,
+    metadataTimeout,
+    files: st.ready
+      ? t.files.map((f, i) => ({
+          index: i, name: f.name, path: f.path, length: f.length,
+          progress: f.progress, type: fileType(f.name),
+        }))
+      : [],
+  };
+}
+
+/* ------------------------------ 添加种子：三入口 ------------------------------ */
+// 入口一：磁力链 / .torrent 的 URL（JSON）
+app.post('/api/add', (req, res) => {
+  const input = (req.body && (req.body.input || req.body.magnet || req.body.url) || '').trim();
+  if (!input) return res.status(400).json({ error: '缺少磁力链或种子地址' });
+  if (!/^(magnet:\?|https?:\/\/)/i.test(input)) {
+    return res.status(400).json({ error: '只接受 magnet: 链接或 http(s) 的 .torrent 地址' });
+  }
+  if (/^magnet:\?/i.test(input) && !/btih:[a-zA-Z0-9]{32,}/i.test(input)) {
+    return res.status(400).json({ error: '磁力链无效：缺少合法的 btih infoHash' });
+  }
+  try {
+    const m = input.match(/btih:([a-zA-Z0-9]+)/i);
+    if (m) {
+      const dup = client.torrents.find((t) => t.infoHash && t.infoHash.toLowerCase() === m[1].toLowerCase());
+      if (dup) return res.json(torrentSummary(dup));
+    }
+    const t = addTorrent(input);
+    return res.json({ infoHash: t.infoHash || null, name: t.name || null, ready: false });
+  } catch (err) {
+    return res.status(500).json({ error: String((err && err.message) || err) });
+  }
+});
+
+// 入口二：.torrent 文件上传（二进制 body，前端用 fetch 直接发文件字节）
+app.post('/api/add-file', express.raw({ type: () => true, limit: '16mb' }), (req, res) => {
+  if (!req.body || !req.body.length) return res.status(400).json({ error: '没有收到文件内容' });
+  try {
+    const t = addTorrent(req.body);
+    return res.json({ infoHash: t.infoHash || null, name: t.name || null, ready: false });
+  } catch (err) {
+    return res.status(400).json({ error: '种子文件解析失败：' + String((err && err.message) || err) });
+  }
+});
+
+/* ------------------------------ 状态与任务管理 ------------------------------ */
+app.get('/api/status', (req, res) => {
+  // 全局进度按字节加权自算：webtorrent 1.9.7 的 client.progress 在全部
+  // 种子完成时仍返回 0（实测），不可靠，不用它。
+  const totalLen = client.torrents.reduce((s, t) => s + (t.length || 0), 0);
+  const totalDl = client.torrents.reduce((s, t) => s + (t.downloaded || 0), 0);
+  res.json({
+    global: {
+      progress: totalLen > 0 ? totalDl / totalLen : 0,
+      downloadSpeed: client.downloadSpeed,
+      uploadSpeed: client.uploadSpeed,
+      numTorrents: client.torrents.length,
+      numPeers: client.torrents.reduce((s, t) => s + t.numPeers, 0),
+    },
+    torrents: client.torrents.map(torrentSummary),
+  });
+});
+
+// 兼容旧接口：只返回种子数组
+app.get('/api/torrents', (req, res) => {
+  res.json(client.torrents.map(torrentSummary));
+});
+
+// 当前生效的可调参数（UI 状态区展示，方便对照实验）
+app.get('/api/config', (req, res) => {
+  res.json({
+    maxPeers: MAX_PEERS,
+    readaheadMb: READAHEAD_MB,
+    metadataTimeoutS: METADATA_TIMEOUT_S,
+    extraTrackers: EXTRA_TRACKERS,
+    downloadDir: DOWNLOAD_DIR,
+  });
+});
+
+app.post('/api/torrent/:infoHash/pause', (req, res) => {
+  const t = client.get(req.params.infoHash);
+  if (!t) return res.status(404).json({ error: '没有这个种子' });
+  t.pause();
+  res.json(torrentSummary(t));
+});
+
+app.post('/api/torrent/:infoHash/resume', (req, res) => {
+  const t = client.get(req.params.infoHash);
+  if (!t) return res.status(404).json({ error: '没有这个种子' });
+  t.resume();
+  res.json(torrentSummary(t));
+});
+
+app.delete('/api/torrent/:infoHash', (req, res) => {
+  const t = client.get(req.params.infoHash);
+  if (!t) return res.status(404).json({ error: '没有这个种子' });
+  const ih = t.infoHash;
+  // 记录各文件在下载目录下的一级目录名，销毁后顺手清掉空壳目录，保持目录整洁
+  const topDirs = [...new Set((t.files || []).map((f) => f.path.split('/')[0]).filter(Boolean))];
+  t.destroy({ destroyStore: true }, () => {
+    stateMap.delete(ih);
+    for (const d of topDirs) {
+      try { fs.rmdirSync(path.join(DOWNLOAD_DIR, d)); } catch (e) { /* 非空或不存在则忽略 */ }
+    }
+    try { fs.unlinkSync(path.join(TORRENT_DIR, ih + '.torrent')); } catch (e) { /* 已不存在则忽略 */ }
+    res.json({ ok: true });
+  });
+});
+
+/* ------------- Range 流式端点（≈ ServeContent + Reader 优先） ------------ */
+const MIME = {
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mkv': 'video/x-matroska',
+  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.srt': 'text/plain; charset=utf-8',
+  '.jpg': 'image/jpeg', '.png': 'image/png',
+};
+
+app.get('/stream/:infoHash/:index', (req, res) => {
+  const t = client.get(req.params.infoHash);
+  const st = stateMap.get(req.params.infoHash);
+  if (!t || !st || !st.ready) return res.status(404).end('种子或元数据不存在');
+  const file = t.files[parseInt(req.params.index, 10)];
+  if (!file) return res.status(404).end('文件不存在');
+
+  // 新读者到来：取消上一个读者的 linger 撤销计时（≈ Webtor linger 语义）
+  const lt = lingerTimers.get(t.infoHash);
+  if (lt) { clearTimeout(lt); lingerTimers.delete(t.infoHash); }
+
+  // 读者驱动优先（Webtor 的核心手感来源）：
+  // select() 把该文件全部分片标为优先下载；createReadStream 再把
+  // 当前读取位置的分片提升为 critical，播放/拖动时先到先播。
+  file.select();
+
+  const pieceLength = t.pieceLength;
+  const fileStartPiece = Math.floor(file.offset / pieceLength);
+  const fileEndPiece = fileStartPiece + Math.ceil(file.length / pieceLength) - 1;
+
+  // 文件头优先：起播时把文件最前面 2 个分片标 critical
+  //（容器元数据 moov/头部都在开头，先到才能秒开画面）
+  t.critical(fileStartPiece, Math.min(fileEndPiece, fileStartPiece + 1));
+
+  const total = file.length;
+  const range = req.headers.range;
+  let start = 0;
+  let end = total - 1;
+  if (range) {
+    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    if (m) {
+      if (m[1]) start = parseInt(m[1], 10);
+      if (m[2]) end = parseInt(m[2], 10);
+      if (start >= total) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return res.status(416).end();
+      }
+      end = Math.min(end, total - 1);
+    }
+  }
+
+  // 预读窗口（对应 Webtor seeder 的 MAX_READAHEAD，默认 20MB）：
+  // 把本次读取点前方 READAHEAD_MB 覆盖的分片整段提到高优先级，
+  // 播放器往前播时数据已经在路上——窗口越大起播越稳、越费带宽。
+  // 拖动（seek）就是发一个新 Range 请求，于是新位置自动获得新窗口。
+  {
+    const startPiece = fileStartPiece + Math.floor(start / pieceLength);
+    const windowPieces = Math.max(1, Math.ceil((READAHEAD_MB * 1024 * 1024) / pieceLength));
+    const winEnd = Math.min(fileEndPiece, startPiece + windowPieces - 1);
+    if (winEnd >= startPiece) t.select(startPiece, winEnd, 2);
+  }
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', MIME[path.extname(file.name).toLowerCase()] || 'application/octet-stream');
+  if (req.query.download === '1') {
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);
+  }
+  res.setHeader('Content-Length', end - start + 1);
+  if (range) {
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  }
+  if (req.method === 'HEAD') return res.end();
+  // HEAD 在上面已单独处理（只回头、不开流），express 会把 HEAD 请求路由进本处理器
+  const stream = file.createReadStream({ start, end });
+  stream.on('error', (err) => { console.error('[stream]', err.message); res.destroy(); });
+  req.on('close', () => {
+    stream.destroy();
+    // linger：读者断开后，预读窗口的优先级保留 LINGER_MS 再撤销，
+    // 对应 Webtor 的 READER_LINGER——拖动/重连回来时不用从零提优先。
+    const ih = t.infoHash;
+    const old = lingerTimers.get(ih);
+    if (old) clearTimeout(old);
+    lingerTimers.set(ih, setTimeout(() => {
+      lingerTimers.delete(ih);
+      try {
+        for (let p = fileStartPiece; p <= fileEndPiece; p++) t.deselect(p, p, 2);
+      } catch (e) { /* 种子已销毁等情况忽略 */ }
+    }, LINGER_MS));
+  });
+  stream.pipe(res);
+});
+
+app.use(express.static(path.join(__dirname, 'public')));
+
+/* ---------------- 启动恢复（≈ torrent-store 持久化） ---------------------- */
+function restoreFromDisk() {
+  let files = [];
+  try { files = fs.readdirSync(TORRENT_DIR).filter((f) => f.endsWith('.torrent')); } catch (e) { /* 目录为空 */ }
+  for (const f of files) {
+    try {
+      addTorrent(fs.readFileSync(path.join(TORRENT_DIR, f)));
+      console.log('[restore]', f);
+    } catch (e) { console.error('[restore]', f, e.message); }
+  }
+  return files.length;
+}
+
+app.listen(PORT, () => {
+  const n = restoreFromDisk();
+  console.log(`webtor-clone 学习版已启动: http://localhost:${PORT}  下载目录=${DOWNLOAD_DIR}  密码门=${AUTH_TOKEN ? '开' : '关'}  恢复种子=${n}`);
+  console.log(`参数: MAX_PEERS=${MAX_PEERS}  READAHEAD_MB=${READAHEAD_MB}  METADATA_TIMEOUT_S=${METADATA_TIMEOUT_S}  EXTRA_TRACKERS=${EXTRA_TRACKERS.length} 条`);
+});
+
+/* ---------------- 未设密码门时不会用到的登录页（极简） -------------------- */
+const LOGIN_HTML = `<!doctype html><html lang="zh" data-theme="dark"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>登录</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d1015;color:#fff;font-family:system-ui}
+form{background:rgba(23,26,33,.6);backdrop-filter:blur(24px) saturate(180%);padding:28px;border-radius:22px;border:1px solid rgba(255,255,255,.14)}
+input,button{font-size:16px;padding:10px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#fff}
+button{background:#30d158;color:#04150a;border:0;font-weight:600;cursor:pointer}</style></head>
+<body><form id="f"><h3 style="margin-top:0">webtor-clone 学习版</h3>
+<input type="password" id="p" placeholder="访问密码" autocomplete="current-password"> <button>进入</button>
+<p id="e" style="color:#ff453a"></p></form>
+<script>document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();
+const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});
+if(r.ok)location.reload();else document.getElementById('e').textContent='密码不对';};</script></body></html>`;
