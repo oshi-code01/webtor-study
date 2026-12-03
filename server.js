@@ -12,11 +12,14 @@
  *   - /stream 接口 ≈ Webtor 用 Go http.ServeContent 输出文件流的做法：
  *     这里用 webtorrent 的 file.createReadStream({start,end}) 挂在一个
  *     手写的 Range 感知端点后面，拖动进度条 = 浏览器发新 Range。
- *   - 分片优先级 ≈ Webtor 的 Reader 驱动优先：createReadStream 把读取点
- *     分片提为 critical；file.select() 把播放文件整体标优先；预读窗口
- *     （READAHEAD_MB）整段提优先级——点哪播哪、拖哪下哪。
- *   - linger ≈ Webtor 的 READER_LINGER（默认 90s）：读者断开后不立刻
- *     撤销分片优先级，留一段窗口给重连/拖动回来，避免反复横跳。
+ *   - 分片优先级 ≈ Webtor 的 Reader 驱动优先（NOW > READAHEAD > NORMAL）：
+ *     起播时进入「播放独占」——撤掉元数据阶段加的全种子默认选择，只给
+ *     正在播的文件优先级 1、读取点前方的预读窗口（READAHEAD_MB）优先级 2、
+ *     文件头 critical；同一秒里其他文件不下载，避免抢带宽饿死播放头
+ *     （实测教训：多文件种子里没在播的文件抢跑，被播的文件饿到卡帧；
+ *     webtorrent 的默认选择是全种子一视同仁，不独占必然重演）。
+ *   - linger ≈ Webtor 的 READER_LINGER（默认 90s）：最后一个读者断开后，
+ *     独占再保留 90 秒才撤销、恢复全种子背景下载，给拖动/重连留窗口。
  *   - 不做 webtor.io 官网的 20 分钟限速：那是 SaaS 的商业限制，
  *     不属于协议/架构本身，本学习版按要求不实现任何时间限速。
  *
@@ -40,17 +43,18 @@ const APP_PASSWORD = process.env.APP_PASSWORD || '';
 
 /* ---------------- 可调参数（调优实验入口，含义见 README） ----------------
  * MAX_PEERS:     单个种子的最大 peer 连接数（webtorrent 的 maxConns）。
- * READAHEAD_MB:  流式播放时的预读窗口（MB）——对齐 Webtor seeder 的
- *                MAX_READAHEAD 默认值 20MB：读取点前方这么多字节的分片
- *                会被提前提到高优先级，拖动/起播更稳，但会多占带宽。
+ * READAHEAD_MB:  流式播放时的预读窗口（MB）——Webtor seeder 的 MAX_READAHEAD
+ *                默认 20MB，但那是给 1080p 时代定的：20MB 在 4K 码率
+ *                （15–40 Mbps）下只够 4–10 秒，窗口一耗尽播放头就裸奔。
+ *                本学习版默认 96MB（4K 下约 20–50 秒），可用环境变量覆盖。
  * EXTRA_TRACKERS: 额外 tracker（逗号分隔），追加到磁力自带 tracker 之外；
  *                不设此变量时用下面这份内置公共 tracker 列表。
  * METADATA_TIMEOUT_S: 元数据等待超时（秒），超时后 UI 给明确提示（不删种）。
  */
 const MAX_PEERS = parseInt(process.env.MAX_PEERS || '55', 10);
-const READAHEAD_MB = parseFloat(process.env.READAHEAD_MB || '20');
+const READAHEAD_MB = parseFloat(process.env.READAHEAD_MB || '96');
 const METADATA_TIMEOUT_S = parseInt(process.env.METADATA_TIMEOUT_S || '120', 10);
-const LINGER_MS = 90 * 1000; // 对应 Webtor READER_LINGER 默认 90 秒
+const LINGER_MS = parseInt(process.env.LINGER_S || '90', 10) * 1000; // 对应 Webtor READER_LINGER 默认 90 秒
 const DEFAULT_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
   'udp://explodie.org:6969/announce',
@@ -117,8 +121,77 @@ client.on('error', (err) => console.error('[webtorrent]', err.message));
 
 // infoHash -> { ready, addedAt, error }，元数据到达后 ready=true
 const stateMap = new Map();
-// infoHash -> linger 定时器（读者断开后延迟撤销预读优先级）
-const lingerTimers = new Map();
+// infoHash -> 播放独占状态 { fileIndex, fileStart, fileEnd, windows, active, timer }
+const focusMap = new Map();
+
+function pieceRangeOf(t, f) {
+  const start = Math.floor(f.offset / t.pieceLength);
+  const end = start + Math.ceil(f.length / t.pieceLength) - 1;
+  return [start, Math.min(end, t.pieces.length - 1)];
+}
+
+// 撤销一个独占状态加过的全部选择；restoreDefault=true 时把全种子默认选择加回来
+function teardownFocus(t, fc, restoreDefault) {
+  try { t.deselect(fc.fileStart, fc.fileEnd, 1); } catch (e) { /* 种子已销毁等情况忽略 */ }
+  for (const w of fc.windows.values()) {
+    try { t.deselect(w.from, w.to, 2); } catch (e) { /* 同上 */ }
+  }
+  fc.windows.clear();
+  if (restoreDefault && !t.destroyed) {
+    try { t.select(0, t.pieces.length - 1, 0); } catch (e) { /* 同上 */ }
+  }
+}
+
+// 进入/维持播放独占：同一秒里只有正在播的文件能下，其他文件让路。
+// webtorrent 1.9.7 的选择模型是「选择列表」：select 追加一条、deselect 按
+// (from,to,priority) 精确删除一条。元数据到达时它加了一条覆盖全种子的
+// 优先级 0 选择（torrent.js _onMetadata），不先精确撤掉它，任何「优先」
+// 都是隔靴搔痒——这正是改造前被播文件会被其他文件饿死的原因。
+function enterFocus(t, fileIndex) {
+  const ih = t.infoHash;
+  let fc = focusMap.get(ih);
+  if (fc && fc.timer) { clearTimeout(fc.timer); fc.timer = null; }
+  if (fc && fc.fileIndex === fileIndex) return fc;
+  if (fc) {
+    teardownFocus(t, fc, false); // 切换播放文件：撤旧独占，随即建新独占，不恢复默认
+  } else {
+    try { t.deselect(0, t.pieces.length - 1, 0); } catch (e) { /* 无此选择则忽略 */ }
+  }
+  const [s, e] = pieceRangeOf(t, t.files[fileIndex]);
+  try { t.select(s, e, 1); } catch (err) { /* 忽略 */ }
+  fc = { fileIndex, fileStart: s, fileEnd: e, windows: new Map(), active: 0, timer: null };
+  focusMap.set(ih, fc);
+  console.log('[focus] 独占开始', ih.slice(0, 8), 'file#', fileIndex, t.files[fileIndex].name);
+  return fc;
+}
+
+// 预读窗口登记（优先级 2）：teardown 时要按 (from,to,2) 精确撤销，
+// 所以必须把加过的窗口都记账；只保留最近 16 个，老的立即撤销防列表膨胀
+//（改造前 linger 用逐片 deselect 撤销整段窗口，(from,to) 对不上，是空操作）。
+function addFocusWindow(t, fc, from, to) {
+  const key = from + ':' + to;
+  if (fc.windows.has(key)) return;
+  try { t.select(from, to, 2); } catch (e) { return; }
+  fc.windows.set(key, { from, to });
+  if (fc.windows.size > 16) {
+    const oldestKey = fc.windows.keys().next().value;
+    const w = fc.windows.get(oldestKey);
+    fc.windows.delete(oldestKey);
+    try { t.deselect(w.from, w.to, 2); } catch (e) { /* 忽略 */ }
+  }
+}
+
+// 最后一个读者断开后，独占保留 LINGER_MS 再释放（≈ Webtor READER_LINGER）
+function scheduleFocusRelease(t, fc) {
+  if (fc.timer) clearTimeout(fc.timer);
+  fc.timer = setTimeout(() => {
+    if (focusMap.get(t.infoHash) !== fc) return;
+    focusMap.delete(t.infoHash);
+    console.log('[focus] 独占释放（linger 到期），恢复背景下载', t.infoHash.slice(0, 8));
+    if (!t.destroyed) teardownFocus(t, fc, true);
+  }, LINGER_MS);
+  if (fc.timer.unref) fc.timer.unref();
+}
 
 function addTorrent(input) {
   // announce: 把 EXTRA_TRACKERS 追加到磁力/种子自带的 tracker 之外，
@@ -180,10 +253,33 @@ function torrentSummary(t) {
     files: st.ready
       ? t.files.map((f, i) => ({
           index: i, name: f.name, path: f.path, length: f.length,
-          progress: f.progress, type: fileType(f.name),
+          progress: fileProgress(t, f), type: fileType(f.name),
         }))
       : [],
   };
+}
+
+// 单文件进度自算，不用 webtorrent 1.9.7 的 f.progress：它的 downloaded
+// getter 有个边界 bug——文件末尾正好落在分片边界上时，(offset+length)
+// % pieceLength === 0，公式会把最后一个完整分片整段扣掉，文件永远差
+// 一个分片到不了 100%（实测：bitfield 全满、'done' 已触发时 8MB 文件
+// 只报 0.9375、400MB 文件只报 0.9988）。这里按 bitfield 逐片数本文件
+// 字节区间内已校验的字节，和 Webtor v2.1.2「只认已验哈希数据」同口径。
+function fileProgress(t, f) {
+  if (!f.length || !t.bitfield || !t.pieces) return 0;
+  const pl = t.pieceLength;
+  const startByte = f.offset;
+  const endByte = f.offset + f.length;
+  let got = 0;
+  const p0 = Math.floor(startByte / pl);
+  const p1 = Math.floor((endByte - 1) / pl);
+  for (let p = p0; p <= p1; p++) {
+    if (!t.bitfield.get(p)) continue;
+    const pieceStart = p * pl;
+    const pieceEnd = Math.min(pieceStart + pl, t.length);
+    got += Math.min(endByte, pieceEnd) - Math.max(startByte, pieceStart);
+  }
+  return got / f.length;
 }
 
 /* ------------------------------ 添加种子：三入口 ------------------------------ */
@@ -273,6 +369,8 @@ app.delete('/api/torrent/:infoHash', (req, res) => {
   const t = client.get(req.params.infoHash);
   if (!t) return res.status(404).json({ error: '没有这个种子' });
   const ih = t.infoHash;
+  const fc0 = focusMap.get(ih);
+  if (fc0) { if (fc0.timer) clearTimeout(fc0.timer); focusMap.delete(ih); }
   // 记录各文件在下载目录下的一级目录名，销毁后顺手清掉空壳目录，保持目录整洁
   const topDirs = [...new Set((t.files || []).map((f) => f.path.split('/')[0]).filter(Boolean))];
   t.destroy({ destroyStore: true }, () => {
@@ -296,25 +394,12 @@ app.get('/stream/:infoHash/:index', (req, res) => {
   const t = client.get(req.params.infoHash);
   const st = stateMap.get(req.params.infoHash);
   if (!t || !st || !st.ready) return res.status(404).end('种子或元数据不存在');
-  const file = t.files[parseInt(req.params.index, 10)];
+  const fileIndex = parseInt(req.params.index, 10);
+  const file = t.files[fileIndex];
   if (!file) return res.status(404).end('文件不存在');
 
-  // 新读者到来：取消上一个读者的 linger 撤销计时（≈ Webtor linger 语义）
-  const lt = lingerTimers.get(t.infoHash);
-  if (lt) { clearTimeout(lt); lingerTimers.delete(t.infoHash); }
-
-  // 读者驱动优先（Webtor 的核心手感来源）：
-  // select() 把该文件全部分片标为优先下载；createReadStream 再把
-  // 当前读取位置的分片提升为 critical，播放/拖动时先到先播。
-  file.select();
-
   const pieceLength = t.pieceLength;
-  const fileStartPiece = Math.floor(file.offset / pieceLength);
-  const fileEndPiece = fileStartPiece + Math.ceil(file.length / pieceLength) - 1;
-
-  // 文件头优先：起播时把文件最前面 2 个分片标 critical
-  //（容器元数据 moov/头部都在开头，先到才能秒开画面）
-  t.critical(fileStartPiece, Math.min(fileEndPiece, fileStartPiece + 1));
+  const [fileStartPiece, fileEndPiece] = pieceRangeOf(t, file);
 
   const total = file.length;
   const range = req.headers.range;
@@ -333,17 +418,8 @@ app.get('/stream/:infoHash/:index', (req, res) => {
     }
   }
 
-  // 预读窗口（对应 Webtor seeder 的 MAX_READAHEAD，默认 20MB）：
-  // 把本次读取点前方 READAHEAD_MB 覆盖的分片整段提到高优先级，
-  // 播放器往前播时数据已经在路上——窗口越大起播越稳、越费带宽。
-  // 拖动（seek）就是发一个新 Range 请求，于是新位置自动获得新窗口。
-  {
-    const startPiece = fileStartPiece + Math.floor(start / pieceLength);
-    const windowPieces = Math.max(1, Math.ceil((READAHEAD_MB * 1024 * 1024) / pieceLength));
-    const winEnd = Math.min(fileEndPiece, startPiece + windowPieces - 1);
-    if (winEnd >= startPiece) t.select(startPiece, winEnd, 2);
-  }
-
+  // 响应头手写、不带 ETag/Last-Modified：媒体请求绝不能被条件请求
+  // 短路成 304 空响应（Webtor self-hosted v2.0.5 的原样教训）
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Type', MIME[path.extname(file.name).toLowerCase()] || 'application/octet-stream');
   if (req.query.download === '1') {
@@ -354,23 +430,40 @@ app.get('/stream/:infoHash/:index', (req, res) => {
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
   }
+  // HEAD 只回头、不开流、也不进播放独占（express 会把 HEAD 路由进本处理器）
   if (req.method === 'HEAD') return res.end();
-  // HEAD 在上面已单独处理（只回头、不开流），express 会把 HEAD 请求路由进本处理器
+
+  // 播放独占：撤全种子默认选择，只让正在播的文件下（见 enterFocus 注释）。
+  // createReadStream 自己还会把本次请求区间提为优先级 1 并对读取点
+  // critical 约 1MB——独占解决的是「其他文件抢带宽」这个更上层的问题。
+  const fc = enterFocus(t, fileIndex);
+  fc.active += 1;
+
+  // 文件头优先：起播时把文件最前面 2 个分片标 critical
+  //（容器元数据 moov/头部都在开头，先到才能秒开画面）
+  t.critical(fileStartPiece, Math.min(fileEndPiece, fileStartPiece + 1));
+
+  // 预读窗口（对应 Webtor seeder 的 MAX_READAHEAD）：把本次读取点前方
+  // READAHEAD_MB 覆盖的分片整段提到优先级 2，播放器往前播时数据已在路上。
+  // 拖动（seek）就是发一个新 Range 请求，于是新位置自动获得新窗口。
+  {
+    const startPiece = fileStartPiece + Math.floor(start / pieceLength);
+    const windowPieces = Math.max(1, Math.ceil((READAHEAD_MB * 1024 * 1024) / pieceLength));
+    const winEnd = Math.min(fileEndPiece, startPiece + windowPieces - 1);
+    if (winEnd >= startPiece) addFocusWindow(t, fc, startPiece, winEnd);
+  }
+
   const stream = file.createReadStream({ start, end });
   stream.on('error', (err) => { console.error('[stream]', err.message); res.destroy(); });
-  req.on('close', () => {
+  // 用 res 的 close 而不是 req 的 close：GET 请求没有 body，req 的 close
+  // 只代表「请求消息收完」，在某些客户端下会提前触发、误杀正在播的流；
+  // res 的 close 才是「响应结束或连接真的断了」。
+  res.on('close', () => {
     stream.destroy();
-    // linger：读者断开后，预读窗口的优先级保留 LINGER_MS 再撤销，
-    // 对应 Webtor 的 READER_LINGER——拖动/重连回来时不用从零提优先。
-    const ih = t.infoHash;
-    const old = lingerTimers.get(ih);
-    if (old) clearTimeout(old);
-    lingerTimers.set(ih, setTimeout(() => {
-      lingerTimers.delete(ih);
-      try {
-        for (let p = fileStartPiece; p <= fileEndPiece; p++) t.deselect(p, p, 2);
-      } catch (e) { /* 种子已销毁等情况忽略 */ }
-    }, LINGER_MS));
+    fc.active -= 1;
+    // linger：最后一个读者断开后，独占保留 LINGER_MS 才释放并恢复
+    // 全种子背景下载（≈ Webtor READER_LINGER，拖动/重连回来不用重建）
+    if (fc.active <= 0) scheduleFocusRelease(t, fc);
   });
   stream.pipe(res);
 });

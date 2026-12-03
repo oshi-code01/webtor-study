@@ -41,7 +41,7 @@ node server.js            # http://localhost:8080
 | `DOWNLOAD_DIR` | `./data` | 种子数据目录（内含 `.torrents/` 存档，见「状态恢复」） |
 | `APP_PASSWORD` | 空（不设门） | 设置后全站需密码登录（cookie 30 天） |
 | `MAX_PEERS` | `55` | 单种子最大 peer 连接数 |
-| `READAHEAD_MB` | `20` | 流式预读窗口（MB），对齐 Webtor seeder 的 `MAX_READAHEAD` |
+| `READAHEAD_MB` | `96` | 流式预读窗口（MB）。Webtor seeder 的 `MAX_READAHEAD` 默认 20MB 是 1080p 时代的值，4K 下只够几秒，本版默认放大到 96MB |
 | `EXTRA_TRACKERS` | 内置 8 条公共 tracker | 逗号分隔，追加到磁力自带 tracker 之外 |
 | `METADATA_TIMEOUT_S` | `120` | 元数据等待超时（秒），超时后 UI 给明确提示（不删种） |
 
@@ -72,7 +72,7 @@ data/
 | 参数 | 默认 | 调大 | 调小 |
 |---|---|---|---|
 | `MAX_PEERS` | 55 | 连接的 peer 更多，热门种子更容易跑满带宽、元数据更快；代价是连接开销与内存占用上升，冷门种子无感（本来就没那么多 peer） | 更省资源、更安静；热门种子可能跑不满速，元数据阶段也可能变慢 |
-| `READAHEAD_MB` | 20（对齐 Webtor seeder 的 `MAX_READAHEAD` 默认） | 起播与拖动后恢复更稳，弱网/慢 peer 下不易卡顿；代价是预取了可能不看的数据，拖动频繁时浪费带宽 | 更省流量、拖动响应更「精准」；慢 peer 下容易播着播着追上下载进度而卡住 |
+| `READAHEAD_MB` | 96（4K 码率下约 20–50 秒预读；Webtor 官方默认 20MB 在 4K 下只够 4–10 秒） | 起播与拖动后恢复更稳，弱网/慢 peer 下不易卡顿；代价是预取了可能不看的数据，拖动频繁时浪费带宽 | 更省流量、拖动响应更「精准」；慢 peer 下容易播着播着追上下载进度而卡住 |
 | `EXTRA_TRACKERS` | 内置 8 条 | 列表越全，死 tracker 只是多等一轮、活 tracker 命中率更高，元数据与找 peer 更快；全死的列表纯浪费等待 | 精简到已知活的 tracker 时发现最快，但某个 tracker 宕机就少一条发现路径 |
 
 实验建议顺序：先在默认参数下记录基线 → 只把 `READAHEAD_MB` 改成 2 和 100 各播一次
