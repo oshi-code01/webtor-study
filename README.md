@@ -91,6 +91,28 @@ data/
 - `DELETE /api/torrent/:infoHash` — 移除并删数据与存档
 - `GET /stream/:infoHash/:fileIndex` — Range 流式读取（206/200）；`?download=1` 为附件下载
 - `POST /login` — 密码门登录（仅设了 `APP_PASSWORD` 时）
+- `POST /api/hls/:infoHash/:fileIndex/start` — 触发 HLS 制备（见下节）
+- `GET /api/hls/:infoHash/:fileIndex/status` — 制备状态/进度/播放列表地址
+- `GET /hls/:infoHash/:fileIndex/index.m3u8|seg_*.ts` — HLS 播放列表与分片
+
+## HLS 制备层（≈ Webtor 的 content-transcoder，2026-12-03 加）
+
+实测教训：原文件整条 Range 直出在桌面 Chrome 上没问题，但在 iPhone 上
+播不了——两个原因叠加：① Safari 的 AVFoundation 对数据到达的稳定性
+要求远高于 Chrome，一条穿过弱隧道的长流喂不动它；② 它对 H.264 的
+profile/level 严格卡表，4K60 却标 L5.1 的文件（上限只够 4K30）会被拒
+解码，表现为「时间在走、画面全黑」。Webtor 官网从不直出原文件：服务
+端先转码/重封装成 HLS 分片再发，这才是它在手机上稳的原因。本层复刻：
+
+- 点播放 → 服务端 ffprobe 探测 → 编码规范（H.264 且 level 容量够、
+  音轨 AAC）则 `-c copy` 只切片（秒级、无损）；否则转码为 1080p30
+  H.264 High@L4.2 + AAC（所有 iPhone 可解的标准规格）。
+- 产物落在 `data/.hls/<infoHash>/<index>/` 并缓存，删种子时一并清理；
+  播放器优先 HLS（Safari 原生 / Chrome 走 hls.js），制备失败自动回退
+  `/stream` 直出。原文件始终保留，可下载。
+- 制备要求文件已下完；转码速度实测（4 vCPU）约为播放速度的 2 倍，
+  播放可边制备边开始，编码始终跑在播放前面。
+- 依赖：系统需装 `ffmpeg`（含 ffprobe）。
 
 ## 部署到 Render（备忘，未实际部署）
 
